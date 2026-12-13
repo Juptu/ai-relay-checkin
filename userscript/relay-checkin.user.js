@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         中转站每日自动签到
 // @namespace    relay-checkin
-// @version      1.1.1
+// @version      1.1.2
 // @description  纯公益中转站每日自动签到：星驰API、AnyRouter、AgentRouter、OmniAi、ChatflowsAI。沿用浏览器已登录会话，不保存密码。
 // @author       Juptu
 // @match        *://*/*
@@ -125,7 +125,24 @@
         "checkedIn", "is_checked_in", "today_checked", "signed_today",
         "has_checked_in", "already_checked_in"]);
       if (flag === true) return true;
-      return /已签到|已经签到|今日已|已领取|already.*(check|sign|claim)/i.test(msgOf(data));
+      if (/已签到|已经签到|今日已|已领取|already.*(check|sign|claim)/i.test(msgOf(data))) return true;
+      // 签到记录列表里有今天的日期（本地或 UTC，兼容不同判日方式）也算已签
+      const now = new Date();
+      const days = new Set([
+        `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`,
+        now.toISOString().slice(0, 10),
+      ]);
+      const seen = new Set();
+      const walk = (v, depth) => {
+        if (!v || depth > 5 || seen.has(v)) return false;
+        if (typeof v === "string") return days.has(v.slice(0, 10));
+        if (typeof v !== "object") return false;
+        seen.add(v);
+        return Object.values(v).some((x) => walk(x, depth + 1));
+      };
+      const records = deepFind(data, ["records", "history", "checkin_records",
+        "checked_dates", "sign_records", "list"]);
+      return records !== undefined && walk(records, 0);
     }
     const amountOf = (d) => deepFind(d, ["amount", "reward", "reward_amount",
       "quota_awarded", "awarded", "bonus"]);
