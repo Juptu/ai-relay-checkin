@@ -1,0 +1,455 @@
+// ==UserScript==
+// @name         中转站每日自动签到
+// @namespace    relay-checkin
+// @version      1.0.0
+// @description  纯公益中转站每日自动签到：星驰API、AnyRouter、AgentRouter、OmniAi、ChatflowsAI。沿用浏览器已登录会话，不保存密码。
+// @author       Juptu
+// @match        *://*/*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_notification
+// @grant        GM_openInTab
+// @grant        GM_registerMenuCommand
+// @run-at       document-idle
+// @updateURL    https://raw.githubusercontent.com/Juptu/ai-relay-checkin/main/userscript/relay-checkin.user.js
+// @downloadURL  https://raw.githubusercontent.com/Juptu/ai-relay-checkin/main/userscript/relay-checkin.user.js
+// ==/UserScript==
+
+(function () {
+  "use strict";
+
+  // 预置站点：dueTime 为每天几点后签（本地时间），约定 = 站点重置 + 10 分钟
+  const SITES = [
+    { id: "xingchiapi", name: "星驰API", host: "api.xingchiapi.com",
+      url: "https://api.xingchiapi.com/dashboard", type: "sub2api",
+      apiPath: "/api/v1/user/checkin", dueTime: "00:10" },
+    { id: "anyrouter", name: "AnyRouter", host: "anyrouter.top",
+      url: "https://anyrouter.top/profile", type: "newapi",
+      apiPath: "/api/user/checkin", dueTime: "08:10" }, // UTC 判日，北京 08:00 重置
+    { id: "agentrouter", name: "AgentRouter", host: "agentrouter.org",
+      url: "https://agentrouter.org/console", type: "login",
+      apiPath: "", dueTime: "00:10", oauth: "github" },
+    { id: "omniai", name: "OmniAi", host: "sub.omniai.cc",
+      url: "https://sub.omniai.cc/custom/daily-checkin", type: "sub2api",
+      apiPath: "", dueTime: "00:10" },
+    { id: "chatflowsai", name: "ChatflowsAI", host: "ai.chatflowsai.com",
+      url: "https://ai.chatflowsai.com/custom/daily-checkin", type: "sub2api",
+      apiPath: "", dueTime: "12:10" }, // 中午 12:00 重置
+  ];
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const p2 = (n) => String(n).padStart(2, "0");
+  const todayStr = (d) => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+
+  function dueMinutes(site) {
+    const [h, m] = site.dueTime.split(":").map((x) => parseInt(x, 10));
+    return h * 60 + m;
+  }
+
+  // 当前签到周期标识：周期从签到时间前 10 分钟（即重置时刻）起算，
+  // 重置前补签记上一周期，不会误跳重置后的新周期。
+  function cycleStr(site, now = new Date()) {
+    const boundary = new Date(now);
+    boundary.setHours(0, dueMinutes(site) - 10, 0, 0);
+    if (now.getTime() < boundary.getTime()) boundary.setDate(boundary.getDate() - 1);
+    return todayStr(boundary);
+  }
+
+  function siteDue(site, now = new Date()) {
+    const due = new Date(now);
+    due.setHours(0, dueMinutes(site), 0, 0);
+    const boundary = new Date(now);
+    boundary.setHours(0, dueMinutes(site) - 10, 0, 0);
+    if (now.getTime() < boundary.getTime()) due.setDate(due.getDate() - 1);
+    if (now.getTime() < due.getTime()) return false;
+    const cycle = cycleStr(site, now);
+    if (GM_getValue(`done:${site.id}`, "") === cycle) return false;
+    // 本周期失败过就退避：普通站 3 小时，登录即签到站 6 小时
+    const fail = GM_getValue(`fail:${site.id}`, null);
+    if (fail && fail.cycle === cycle) {
+      const backoff = (site.type === "login" ? 6 : 3) * 3600 * 1000;
+      if (now.getTime() - fail.at < backoff) return false;
+    }
+    return true;
+  }
+
+  function record(site, result) {
+    const cycle = cycleStr(site);
+    GM_setValue(`last:${site.id}`, {
+      status: result.status, message: result.message, at: new Date().toISOString(),
+    });
+    if (result.status === "success" || result.status === "already") {
+      GM_setValue(`done:${site.id}`, cycle);
+      GM_setValue(`fail:${site.id}`, null);
+    } else {
+      GM_setValue(`fail:${site.id}`, { cycle, at: Date.now() });
+    }
+    try {
+      GM_notification({
+        title: "中转站每日签到",
+        text: `${site.name}：${result.message}`,
+        timeout: 6000,
+      });
+    } catch (_) { /* 通知不可用就算了 */ }
+    console.log(`[relay-checkin] ${site.name}: ${result.status} ${result.message}`);
+  }
+
+  // ===== 在站点页面里执行的签到逻辑（与扩展版共用同一套接口判断）=====
+  async function pageCheckin(type, customPath) {
+    const sleepInPage = (ms) => new Promise((r) => setTimeout(r, ms));
+    const msgOf = (d) => (d && typeof d === "object"
+      ? String(d.message || d.msg || d.error || d.detail || "") : "");
+    function deepFind(obj, keys, depth = 0) {
+      if (!obj || typeof obj !== "object" || depth > 4) return undefined;
+      for (const k of keys) if (obj[k] !== undefined && obj[k] !== null) return obj[k];
+      for (const v of Object.values(obj)) {
+        if (v && typeof v === "object") {
+          const hit = deepFind(v, keys, depth + 1);
+          if (hit !== undefined) return hit;
+        }
+      }
+      return undefined;
+    }
+    function alreadyChecked(data) {
+      const flag = deepFind(data, ["claimed_today", "checked_in", "checked_in_today",
+        "checkedIn", "is_checked_in", "today_checked", "signed_today",
+        "has_checked_in", "already_checked_in"]);
+      if (flag === true) return true;
+      return /已签到|已经签到|今日已|已领取|already.*(check|sign|claim)/i.test(msgOf(data));
+    }
+    const amountOf = (d) => deepFind(d, ["amount", "reward", "reward_amount",
+      "quota_awarded", "awarded", "bonus"]);
+    async function fetchJson(path, options = {}) {
+      const res = await fetch(path, { credentials: "include", ...options });
+      const text = await res.text();
+      let data = null;
+      try { data = JSON.parse(text); } catch (_) { /* 非 JSON */ }
+      return { status: res.status, ok: res.ok, data };
+    }
+    const isSuccess = (d) => !!d && (d.success === true || d.code === 0
+      || d.code === 200 || d.code === "0" || d.status === "success" || d.status === "ok");
+
+    async function domFallback() {
+      for (let i = 0; i < 6; i++) {
+        const els = Array.from(document.querySelectorAll(
+          'button, a, [role="button"], input[type="button"]'));
+        const label = (el) => (el.innerText || el.value || el.textContent || "").trim();
+        if (els.some((el) => /已签到|今日已签|已领取/.test(label(el)))) {
+          return { status: "already", message: "页面显示今日已签到" };
+        }
+        const btn = els.find((el) => /每日签到|立即签到|签到领取|签到|check[\s-]?in/i.test(label(el))
+          && !/已签到|已领取/.test(label(el)) && !el.disabled && el.offsetParent !== null);
+        if (btn) {
+          btn.click();
+          await sleepInPage(1800);
+          return { status: "success", message: "已点击签到按钮，请确认额度到账" };
+        }
+        await sleepInPage(600);
+      }
+      return null;
+    }
+
+    async function sub2apiCheckin() {
+      function readToken() {
+        let t = localStorage.getItem("auth_token") || localStorage.getItem("access_token") || "";
+        if (t && t.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(t);
+            t = parsed.access_token || parsed.auth_token || parsed.token || "";
+          } catch (_) { t = ""; }
+        }
+        return t.replace(/^"|"$/g, "");
+      }
+      let token = readToken();
+      if (!token) return { status: "needs-login", message: "未检测到登录状态，请先登录该站" };
+
+      async function refreshToken() {
+        const rt = localStorage.getItem("refresh_token");
+        if (!rt) return false;
+        try {
+          const r = await fetchJson("/api/v1/auth/refresh", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ refresh_token: rt }),
+          });
+          if (!r.ok) return false;
+          const nt = deepFind(r.data, ["access_token", "auth_token", "token"]);
+          if (!nt) return false;
+          token = String(nt);
+          localStorage.setItem("auth_token", token);
+          const nrt = deepFind(r.data, ["refresh_token"]);
+          if (nrt) localStorage.setItem("refresh_token", String(nrt));
+          return true;
+        } catch (_) { return false; }
+      }
+      async function authed(path, method) {
+        const opt = () => ({
+          method,
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: method === "POST" ? "{}" : undefined,
+        });
+        let r = await fetchJson(path, opt());
+        if (r.status === 401 && (await refreshToken())) r = await fetchJson(path, opt());
+        return r;
+      }
+
+      const paths = [...new Set([customPath, "/api/v1/user/checkin", "/api/v1/checkin"].filter(Boolean))];
+      let lastErr = "";
+      for (const path of paths) {
+        const st = await authed(path, "GET");
+        if (st.status === 401 || st.status === 403) {
+          return { status: "needs-login", message: "登录已过期，请重新登录该站" };
+        }
+        if (st.status === 404 || st.status === 405) { lastErr = `${path} 不存在`; continue; }
+        if (st.ok && st.data) {
+          if (deepFind(st.data, ["enabled"]) === false) {
+            return { status: "disabled", message: "该站未开启每日签到" };
+          }
+          if (alreadyChecked(st.data)) return { status: "already", message: "今日已签到" };
+        }
+        const post = await authed(path, "POST");
+        if (post.status === 404 || post.status === 405) { lastErr = `${path} 不存在`; continue; }
+        if (post.status === 401 || post.status === 403) {
+          return { status: "needs-login", message: "登录已过期，请重新登录该站" };
+        }
+        if (alreadyChecked(post.data)) return { status: "already", message: "今日已签到" };
+        if (post.ok && (isSuccess(post.data) || amountOf(post.data) !== undefined)) {
+          const amt = amountOf(post.data);
+          return { status: "success", message: amt !== undefined ? `签到成功，奖励 ${amt}` : "签到成功" };
+        }
+        lastErr = msgOf(post.data) || `HTTP ${post.status}`;
+        const recheck = await authed(path, "GET");
+        if (recheck.ok && alreadyChecked(recheck.data)) {
+          return { status: "already", message: "今日已签到" };
+        }
+        return { status: "error", message: `签到接口返回异常：${lastErr}` };
+      }
+      const dom = await domFallback();
+      if (dom) return dom;
+      return { status: "unsupported", message: `未找到签到接口（${lastErr}），页面上也没有签到按钮` };
+    }
+
+    async function newapiCheckin() {
+      function storedUserId() {
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          const raw = localStorage.getItem(key);
+          if (!raw) continue;
+          if (/^(uid|user_id|userId)$/i.test(key) && /^\d+$/.test(raw.trim())) return raw.trim();
+          try {
+            const u = JSON.parse(raw);
+            const obj = u && (u.data || u.user || u);
+            if (obj && (obj.id || obj.user_id) && (obj.username || obj.email || obj.display_name)) {
+              return String(obj.id || obj.user_id);
+            }
+          } catch (_) { /* 不是 JSON */ }
+        }
+        return "";
+      }
+      let userId = storedUserId();
+      const bearer = (() => {
+        for (const key of ["access_token", "auth_token", "token"]) {
+          const v = localStorage.getItem(key);
+          if (v && !v.startsWith("sk-") && v.length > 20 && !v.startsWith("{")) return v;
+        }
+        return "";
+      })();
+      const headers = () => {
+        const h = { "Content-Type": "application/json" };
+        if (userId) h["New-Api-User"] = userId;
+        if (bearer) h.Authorization = `Bearer ${bearer}`;
+        return h;
+      };
+
+      let self = await fetchJson("/api/user/self", { headers: headers() });
+      if (!self.data) { // WAF 挑战页可能导致首次非 JSON
+        await sleepInPage(2500);
+        self = await fetchJson("/api/user/self", { headers: headers() });
+      }
+      if (self.status === 401 || self.status === 403 || (self.data && self.data.success === false)) {
+        const dom = await domFallback();
+        if (dom) return dom;
+        return { status: "needs-login",
+          message: `未登录或登录已过期（${msgOf(self.data) || `HTTP ${self.status}`}），请打开该站确认已登录` };
+      }
+      if (self.ok && self.data) {
+        const id = deepFind(self.data, ["id", "user_id"]);
+        if (id) userId = String(id);
+      }
+
+      const month = new Date().toISOString().slice(0, 7);
+      const statusPath = customPath || "/api/user/checkin";
+      const st = await fetchJson(`${statusPath}?month=${month}`, { headers: headers() });
+      if (st.ok && st.data) {
+        if (deepFind(st.data, ["enabled", "checkin_enabled"]) === false) {
+          return { status: "disabled", message: "该站未开启每日签到" };
+        }
+        if (alreadyChecked(st.data)) return { status: "already", message: "今日已签到" };
+      }
+
+      const postPaths = [...new Set([customPath, "/api/user/checkin",
+        "/api/user/sign_in", "/api/user/check_in"].filter(Boolean))];
+      let lastErr = "";
+      for (const path of postPaths) {
+        const post = await fetchJson(path, { method: "POST", headers: headers() });
+        if (post.status === 404 || post.status === 405) { lastErr = `${path} 不存在`; continue; }
+        if (post.status === 401 || post.status === 403) {
+          return { status: "needs-login", message: "登录已过期，请重新登录该站" };
+        }
+        if (alreadyChecked(post.data)) return { status: "already", message: "今日已签到" };
+        if (post.ok && (isSuccess(post.data) || amountOf(post.data) !== undefined)) {
+          const amt = amountOf(post.data);
+          let label = amt !== undefined ? `奖励 ${amt}` : "";
+          if (typeof amt === "number" && amt >= 10000) {
+            try {
+              const st2 = await fetchJson("/api/status", { headers: headers() });
+              const per = deepFind(st2.data, ["quota_per_unit"]);
+              if (per) label = `奖励 $${(amt / per).toFixed(2)}`;
+            } catch (_) { /* 显示原始值 */ }
+          }
+          return { status: "success", message: label ? `签到成功，${label}` : "签到成功" };
+        }
+        lastErr = msgOf(post.data) || `HTTP ${post.status}`;
+        if (/turnstile|验证码|captcha/i.test(lastErr)) {
+          return { status: "error", message: "该站签到需要验证码，请打开站点手动签到一次" };
+        }
+        return { status: "error", message: `签到接口返回异常：${lastErr}` };
+      }
+      const dom = await domFallback();
+      if (dom) return dom;
+      return { status: "unsupported", message: `未找到签到接口（${lastErr}），页面上也没有签到按钮` };
+    }
+
+    try {
+      if (type === "sub2api") return await sub2apiCheckin();
+      if (type === "newapi") return await newapiCheckin();
+      return await newapiCheckin();
+    } catch (e) {
+      return { status: "error", message: `执行出错：${e && e.message ? e.message : e}` };
+    }
+  }
+
+  // ===== AgentRouter：登录即签到，退出后用 GitHub 重登 =====
+  async function agentRouterFlow(site) {
+    const state = GM_getValue("agentrouter:flow", null);
+    const onLogin = location.pathname.startsWith("/login");
+
+    if (state && state.cycle === cycleStr(site) && Date.now() - state.at < 5 * 60 * 1000) {
+      if (onLogin) {
+        // 在登录页点 GitHub 按钮（沿用浏览器已登录的 GitHub）
+        for (let i = 0; i < 8; i++) {
+          const btn = Array.from(document.querySelectorAll('button, a, [role="button"]'))
+            .find((el) => /github/i.test(el.innerText || el.textContent || "")
+              && el.offsetParent !== null);
+          if (btn) { btn.click(); return; }
+          await sleep(800);
+        }
+        GM_setValue("agentrouter:flow", null);
+        record(site, { status: "error", message: "登录页没找到 GitHub 按钮，请手动登录一次" });
+        return;
+      }
+      // 已跳回站点：核对登录状态
+      await sleep(1500);
+      try {
+        const res = await fetch("/api/user/self", { credentials: "include" });
+        const data = await res.json().catch(() => null);
+        GM_setValue("agentrouter:flow", null);
+        if (res.ok && data && data.success !== false) {
+          const quota = data.data && data.data.quota;
+          const grew = typeof state.quota === "number" && typeof quota === "number"
+            && quota > state.quota;
+          record(site, grew
+            ? { status: "success", message: "重登签到成功，额度已到账" }
+            : { status: "already", message: "重登完成，额度未变化（今日可能已签到）" });
+          maybeClose(site);
+        } else {
+          record(site, { status: "error", message: "重登后仍未登录，请手动登录一次" });
+        }
+      } catch (_) {
+        GM_setValue("agentrouter:flow", null);
+        record(site, { status: "error", message: "重登后核对失败，请手动确认登录状态" });
+      }
+      return;
+    }
+
+    if (!siteDue(site) || onLogin) return;
+    // 记录签到前余额，退出，再去登录页
+    let quota;
+    try {
+      const res = await fetch("/api/user/self", { credentials: "include" });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || data.success === false) {
+        record(site, { status: "needs-login", message: "未登录，请先在浏览器里登录该站" });
+        return;
+      }
+      quota = data.data && data.data.quota;
+    } catch (_) {
+      record(site, { status: "error", message: "读取登录状态失败" });
+      return;
+    }
+    GM_setValue("agentrouter:flow", { cycle: cycleStr(site), at: Date.now(), quota });
+    try { await fetch("/api/user/logout", { credentials: "include" }); } catch (_) { /* 继续 */ }
+    location.href = "/login";
+  }
+
+  function maybeClose(site) {
+    // 脚本自动打开的标签页，签完关掉；用户自己打开的不动
+    const opened = GM_getValue(`opened:${site.id}`, 0);
+    if (opened && Date.now() - opened < 5 * 60 * 1000) {
+      GM_setValue(`opened:${site.id}`, 0);
+      setTimeout(() => window.close(), 1500);
+    }
+  }
+
+  // ===== 调度 =====
+  async function runOnSite(site) {
+    if (site.type === "login") { await agentRouterFlow(site); return; }
+    if (!siteDue(site)) return;
+    await sleep(1200); // 等 SPA / WAF cookie 就绪
+    const result = await pageCheckin(site.type, site.apiPath);
+    record(site, result);
+    if (result.status === "success" || result.status === "already") maybeClose(site);
+  }
+
+  function scheduleFromAnyPage() {
+    // 在任意网页上巡检：到期的站后台打开签到页（每站 30 分钟内只开一次）
+    for (const site of SITES) {
+      if (!siteDue(site)) continue;
+      const lastOpen = GM_getValue(`opened:${site.id}`, 0);
+      if (Date.now() - lastOpen < 30 * 60 * 1000) continue;
+      GM_setValue(`opened:${site.id}`, Date.now());
+      try {
+        GM_openInTab(site.url, { active: false, insert: true });
+      } catch (_) {
+        window.open(site.url, "_blank");
+      }
+      break; // 一次只开一个，避免一堆标签页
+    }
+  }
+
+  try {
+    GM_registerMenuCommand("立即签到全部站点", () => {
+      for (const site of SITES) {
+        GM_setValue(`fail:${site.id}`, null);
+        GM_setValue(`opened:${site.id}`, Date.now());
+        GM_openInTab(site.url, { active: false, insert: true });
+      }
+    });
+    GM_registerMenuCommand("查看签到状态", () => {
+      const lines = SITES.map((s) => {
+        const last = GM_getValue(`last:${s.id}`, null);
+        return `${s.name}：${last ? `${last.message}（${last.at.slice(0, 16).replace("T", " ")}）` : "还没签过"}`;
+      });
+      alert(lines.join("\n"));
+    });
+  } catch (_) { /* 菜单不可用就算了 */ }
+
+  const current = SITES.find((s) => location.hostname === s.host);
+  if (current) {
+    runOnSite(current);
+  } else if (window.top === window.self) {
+    // 打开任意网页时顺手巡检一次，之后每 30 分钟再巡检（页面开着时）
+    scheduleFromAnyPage();
+    setInterval(scheduleFromAnyPage, 30 * 60 * 1000);
+  }
+})();

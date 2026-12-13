@@ -1,0 +1,32 @@
+{
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "中转站每日自动签到"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "description": "纯公益中转站每日自动签到，预置星驰API、AnyRouter、AgentRouter、OmniAi、ChatflowsAI，沿用浏览器已登录会话，不保存密码。",
+  "host_permissions": [
+    "https://api.xingchiapi.com/*",
+    "https://anyrouter.top/*",
+    "https://agentrouter.org/*",
+    "https://sub.omniai.cc/*",
+    "https://ai.chatflowsai.com/*"
+  ],
+  "manifest_version": 3,
+  "name": "中转站每日自动签到",
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "permissions": [
+    "storage",
+    "alarms",
+    "notifications",
+    "scripting",
+    "tabs",
+    "cookies"
+  ],
+  "version": "1.2.5"
+}
