@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         中转站每日自动签到
 // @namespace    relay-checkin
-// @version      1.0.0
+// @version      1.0.1
 // @description  纯公益中转站每日自动签到：星驰API、AnyRouter、AgentRouter、OmniAi、ChatflowsAI。沿用浏览器已登录会话，不保存密码。
 // @author       Juptu
 // @match        *://*/*
@@ -262,7 +262,7 @@
       };
 
       let self = await fetchJson("/api/user/self", { headers: headers() });
-      if (!self.data) { // WAF 挑战页可能导致首次非 JSON
+      for (let i = 0; i < 3 && !self.data; i++) { // WAF 挑战页可能导致首次非 JSON
         await sleepInPage(2500);
         self = await fetchJson("/api/user/self", { headers: headers() });
       }
@@ -402,12 +402,35 @@
   }
 
   // ===== 调度 =====
+  function toast(text) {
+    try {
+      const el = document.createElement("div");
+      el.textContent = text;
+      el.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:999999;"
+        + "background:#222;color:#fff;padding:10px 14px;border-radius:8px;"
+        + "font-size:14px;box-shadow:0 4px 16px rgba(0,0,0,.3)";
+      document.body.appendChild(el);
+      setTimeout(() => el.remove(), 6000);
+    } catch (_) { /* 页面不允许注入就算了 */ }
+  }
+
   async function runOnSite(site) {
     if (site.type === "login") { await agentRouterFlow(site); return; }
-    if (!siteDue(site)) return;
+    // 用户自己打开站点页面时不受失败退避限制，立即重试；
+    // 脚本后台打开的标签页仍按退避走，避免刷屏
+    const openedByScript = Date.now() - GM_getValue(`opened:${site.id}`, 0) < 5 * 60 * 1000;
+    if (!siteDue(site)) {
+      if (openedByScript) return;
+      if (GM_getValue(`done:${site.id}`, "") === cycleStr(site)) return;
+      const due = new Date(); due.setHours(0, dueMinutes(site), 0, 0);
+      const boundary = new Date(); boundary.setHours(0, dueMinutes(site) - 10, 0, 0);
+      if (Date.now() < boundary.getTime()) due.setDate(due.getDate() - 1);
+      if (Date.now() < due.getTime()) return; // 还没到签到时间
+    }
     await sleep(1200); // 等 SPA / WAF cookie 就绪
     const result = await pageCheckin(site.type, site.apiPath);
     record(site, result);
+    toast(`${site.name}：${result.message}`);
     if (result.status === "success" || result.status === "already") maybeClose(site);
   }
 
