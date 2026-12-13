@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         中转站每日自动签到
 // @namespace    relay-checkin
-// @version      1.0.1
+// @version      1.1.0
 // @description  纯公益中转站每日自动签到：星驰API、AnyRouter、AgentRouter、OmniAi、ChatflowsAI。沿用浏览器已登录会话，不保存密码。
 // @author       Juptu
 // @match        *://*/*
@@ -36,6 +36,12 @@
       url: "https://ai.chatflowsai.com/custom/daily-checkin", type: "sub2api",
       apiPath: "", dueTime: "12:10" }, // 中午 12:00 重置
   ];
+
+  function allSites() {
+    const custom = GM_getValue("customSites", []);
+    const disabled = GM_getValue("disabled", {});
+    return [...SITES, ...custom].map((x) => ({ ...x, enabled: !disabled[x.id] }));
+  }
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const p2 = (n) => String(n).padStart(2, "0");
@@ -323,7 +329,9 @@
     try {
       if (type === "sub2api") return await sub2apiCheckin();
       if (type === "newapi") return await newapiCheckin();
-      return await newapiCheckin();
+      // 自动识别：页面有网页登录令牌多半是 Sub2API，否则按 NewAPI
+      const hasToken = !!(localStorage.getItem("auth_token") || localStorage.getItem("access_token"));
+      return hasToken ? await sub2apiCheckin() : await newapiCheckin();
     } catch (e) {
       return { status: "error", message: `执行出错：${e && e.message ? e.message : e}` };
     }
@@ -415,6 +423,7 @@
   }
 
   async function runOnSite(site) {
+    if (!site.enabled) return;
     if (site.type === "login") { await agentRouterFlow(site); return; }
     // 用户自己打开站点页面时不受失败退避限制，立即重试；
     // 脚本后台打开的标签页仍按退避走，避免刷屏
@@ -434,10 +443,148 @@
     if (result.status === "success" || result.status === "already") maybeClose(site);
   }
 
+  // ---------- 面板 UI ----------
+  function esc(t) {
+    return String(t ?? "").replace(/[&<>"']/g, (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function openPanel() {
+    document.getElementById("relay-checkin-panel")?.remove();
+    const wrap = document.createElement("div");
+    wrap.id = "relay-checkin-panel";
+    wrap.style.cssText = "position:fixed;inset:0;z-index:999998;background:rgba(0,0,0,.45);"
+      + "display:flex;align-items:center;justify-content:center;font-family:system-ui,sans-serif";
+    const rows = allSites().map((s) => {
+      const last = GM_getValue(`last:${s.id}`, null);
+      const done = GM_getValue(`done:${s.id}`, "") === cycleStr(s);
+      const status = done ? "本周期已签" : last ? esc(last.message) : "暂无记录";
+      const custom = !SITES.some((x) => x.id === s.id);
+      return `<div style="display:flex;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid #eee">
+        <div style="flex:1;min-width:0">
+          <b>${esc(s.name)}</b> <span style="color:#888;font-size:12px">${esc(s.host)} · ${esc(s.dueTime)} 签</span>
+          <div style="color:#555;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${status}</div>
+        </div>
+        <label style="font-size:13px"><input type="checkbox" data-enable="${esc(s.id)}" ${s.enabled ? "checked" : ""}> 启用</label>
+        <button data-sign="${esc(s.id)}">立即签到</button>
+        ${custom ? `<button data-del="${esc(s.id)}">删除</button>` : ""}
+      </div>`;
+    }).join("");
+    wrap.innerHTML = `<div style="background:#fff;color:#222;width:min(560px,94vw);max-height:88vh;overflow:auto;
+        border-radius:12px;padding:18px 20px;box-shadow:0 10px 40px rgba(0,0,0,.3)">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <h3 style="margin:0">中转站每日自动签到</h3>
+        <button id="rc-close">关闭</button>
+      </div>
+      ${rows}
+      <div style="margin-top:12px"><button id="rc-all">全部签到</button></div>
+      <h4 style="margin:18px 0 8px">添加站点</h4>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:14px">
+        <input id="rc-name" placeholder="名称，如 某某API">
+        <input id="rc-url" placeholder="网址 https://example.com">
+        <select id="rc-type">
+          <option value="auto">自动识别</option>
+          <option value="sub2api">Sub2API</option>
+          <option value="newapi">NewAPI / OpenAPI</option>
+          <option value="login">登录即签到</option>
+        </select>
+        <input id="rc-time" placeholder="签到时间 00:10" value="00:10">
+        <input id="rc-page" placeholder="签到页网址（可选）">
+        <input id="rc-api" placeholder="签到接口路径（可选）">
+      </div>
+      <div style="margin-top:10px"><button id="rc-add">添加</button>
+      <span id="rc-msg" style="color:#c00;font-size:13px;margin-left:8px"></span></div>
+      <p style="color:#888;font-size:12px;margin:14px 0 0">签到时间按站点重置后 10 分钟填，如 08:00 重置填 08:10。添加后请先在浏览器登录该站。</p>
+    </div>`;
+    document.body.appendChild(wrap);
+    wrap.addEventListener("click", (e) => { if (e.target === wrap) wrap.remove(); });
+    wrap.querySelector("#rc-close").onclick = () => wrap.remove();
+    wrap.querySelector("#rc-all").onclick = () => {
+      for (const s of allSites()) {
+        GM_setValue(`fail:${s.id}`, null);
+        GM_setValue(`opened:${s.id}`, Date.now());
+        GM_openInTab(s.url, { active: false, insert: true });
+      }
+      toast("已打开各站签到页，稍等看通知");
+    };
+    wrap.querySelectorAll("[data-enable]").forEach((el) => {
+      el.onchange = () => {
+        const disabled = GM_getValue("disabled", {});
+        disabled[el.dataset.enable] = !el.checked;
+        GM_setValue("disabled", disabled);
+      };
+    });
+    wrap.querySelectorAll("[data-sign]").forEach((el) => {
+      el.onclick = async () => {
+        const site = allSites().find((s) => s.id === el.dataset.sign);
+        if (!site) return;
+        if (site.host === location.hostname && site.type !== "login") {
+          el.textContent = "签到中…";
+          const result = await pageCheckin(site.type, site.apiPath);
+          record(site, result);
+          toast(`${site.name}：${result.message}`);
+          openPanel();
+        } else {
+          GM_setValue(`fail:${site.id}`, null);
+          GM_setValue(`opened:${site.id}`, Date.now());
+          GM_openInTab(site.url, { active: false, insert: true });
+          toast(`已打开 ${site.name} 签到页`);
+        }
+      };
+    });
+    wrap.querySelectorAll("[data-del]").forEach((el) => {
+      el.onclick = () => {
+        GM_setValue("customSites",
+          GM_getValue("customSites", []).filter((s) => s.id !== el.dataset.del));
+        openPanel();
+      };
+    });
+    wrap.querySelector("#rc-add").onclick = () => {
+      const msg = wrap.querySelector("#rc-msg");
+      const name = wrap.querySelector("#rc-name").value.trim();
+      const urlRaw = wrap.querySelector("#rc-url").value.trim();
+      const type = wrap.querySelector("#rc-type").value;
+      const time = wrap.querySelector("#rc-time").value.trim() || "00:10";
+      const pageRaw = wrap.querySelector("#rc-page").value.trim();
+      const apiPath = wrap.querySelector("#rc-api").value.trim();
+      let url;
+      try { url = new URL(urlRaw.startsWith("http") ? urlRaw : `https://${urlRaw}`); }
+      catch (_) { msg.textContent = "网址格式不对"; return; }
+      if (!name) { msg.textContent = "请填名称"; return; }
+      if (!/^\d{1,2}:\d{2}$/.test(time)) { msg.textContent = "签到时间格式如 00:10"; return; }
+      if (allSites().some((s) => s.host === url.hostname)) { msg.textContent = "这个站已经在列表里了"; return; }
+      const site = {
+        id: `custom-${url.hostname}`,
+        name,
+        host: url.hostname,
+        url: pageRaw || url.href,
+        type,
+        apiPath,
+        dueTime: time,
+        ...(type === "login" ? { oauth: "github" } : {}),
+      };
+      GM_setValue("customSites", [...GM_getValue("customSites", []), site]);
+      openPanel();
+      toast(`已添加 ${name}，请先登录该站`);
+    };
+  }
+
+  function showPanelButton() {
+    if (document.getElementById("relay-checkin-btn")) return;
+    const btn = document.createElement("button");
+    btn.id = "relay-checkin-btn";
+    btn.textContent = "签到";
+    btn.style.cssText = "position:fixed;left:16px;bottom:16px;z-index:999997;"
+      + "background:#222;color:#fff;border:0;padding:8px 14px;border-radius:999px;"
+      + "font-size:14px;cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,.3)";
+    btn.onclick = openPanel;
+    document.body.appendChild(btn);
+  }
+
   function scheduleFromAnyPage() {
     // 在任意网页上巡检：到期的站后台打开签到页（每站 30 分钟内只开一次）
-    for (const site of SITES) {
-      if (!siteDue(site)) continue;
+    for (const site of allSites()) {
+      if (!site.enabled || !siteDue(site)) continue;
       const lastOpen = GM_getValue(`opened:${site.id}`, 0);
       if (Date.now() - lastOpen < 30 * 60 * 1000) continue;
       GM_setValue(`opened:${site.id}`, Date.now());
@@ -452,14 +599,15 @@
 
   try {
     GM_registerMenuCommand("立即签到全部站点", () => {
-      for (const site of SITES) {
+      for (const site of allSites()) {
         GM_setValue(`fail:${site.id}`, null);
         GM_setValue(`opened:${site.id}`, Date.now());
         GM_openInTab(site.url, { active: false, insert: true });
       }
     });
-    GM_registerMenuCommand("查看签到状态", () => {
-      const lines = SITES.map((s) => {
+    GM_registerMenuCommand("打开签到面板", openPanel);
+  GM_registerMenuCommand("查看签到状态", () => {
+      const lines = allSites().map((s) => {
         const last = GM_getValue(`last:${s.id}`, null);
         return `${s.name}：${last ? `${last.message}（${last.at.slice(0, 16).replace("T", " ")}）` : "还没签过"}`;
       });
@@ -467,8 +615,9 @@
     });
   } catch (_) { /* 菜单不可用就算了 */ }
 
-  const current = SITES.find((s) => location.hostname === s.host);
+  const current = allSites().find((s) => location.hostname === s.host);
   if (current) {
+    showPanelButton();
     runOnSite(current);
   } else if (window.top === window.self) {
     // 打开任意网页时顺手巡检一次，之后每 30 分钟再巡检（页面开着时）
