@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         中转站每日自动签到
 // @namespace    relay-checkin
-// @version      1.1.2
+// @version      1.1.3
 // @description  纯公益中转站每日自动签到：星驰API、AnyRouter、AgentRouter、OmniAi、ChatflowsAI。沿用浏览器已登录会话，不保存密码。
 // @author       Juptu
 // @match        *://*/*
@@ -358,6 +358,43 @@
     }
   }
 
+
+  // NewAPI 系站点查登录状态要带 New-Api-User 头，只靠 cookie 会被判未登录
+  function selfHeaders() {
+    const h = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      const raw = localStorage.getItem(key);
+      if (!raw) continue;
+      if (/^(uid|user_id|userId)$/i.test(key) && /^\d+$/.test(raw.trim())) {
+        h["New-Api-User"] = raw.trim(); break;
+      }
+      try {
+        const u = JSON.parse(raw);
+        const obj = u && (u.data || u.user || u);
+        if (obj && (obj.id || obj.user_id) && (obj.username || obj.email || obj.display_name)) {
+          h["New-Api-User"] = String(obj.id || obj.user_id); break;
+        }
+      } catch (_) { /* 不是 JSON */ }
+    }
+    return h;
+  }
+
+  async function fetchSelf() {
+    for (let i = 0; i < 3; i++) {
+      try {
+        const res = await fetch("/api/user/self",
+          { credentials: "include", headers: selfHeaders() });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data && data.success !== false) return { ok: true, data };
+        if (i === 2) return { ok: false, data, status: res.status };
+      } catch (_) {
+        if (i === 2) return { ok: false, data: null, status: 0 };
+      }
+      await sleep(1500);
+    }
+  }
+
   // ===== AgentRouter：登录即签到，退出后用 GitHub 重登 =====
   async function agentRouterFlow(site) {
     const state = GM_getValue("agentrouter:flow", null);
@@ -380,10 +417,9 @@
       // 已跳回站点：核对登录状态
       await sleep(1500);
       try {
-        const res = await fetch("/api/user/self", { credentials: "include" });
-        const data = await res.json().catch(() => null);
+        const { ok, data } = await fetchSelf();
         GM_setValue("agentrouter:flow", null);
-        if (res.ok && data && data.success !== false) {
+        if (ok) {
           const quota = data.data && data.data.quota;
           const grew = typeof state.quota === "number" && typeof quota === "number"
             && quota > state.quota;
@@ -403,19 +439,15 @@
 
     if (!siteDue(site) || onLogin) return;
     // 记录签到前余额，退出，再去登录页
-    let quota;
-    try {
-      const res = await fetch("/api/user/self", { credentials: "include" });
-      const data = await res.json().catch(() => null);
-      if (!res.ok || !data || data.success === false) {
-        record(site, { status: "needs-login", message: "未登录，请先在浏览器里登录该站" });
-        return;
-      }
-      quota = data.data && data.data.quota;
-    } catch (_) {
-      record(site, { status: "error", message: "读取登录状态失败" });
+    const { ok, data, status } = await fetchSelf();
+    if (!ok) {
+      const why = (data && (data.message || data.msg)) || `HTTP ${status}`;
+      record(site, { status: "needs-login",
+        message: `未登录或登录状态读取失败（${why}），请确认已登录该站` });
+      toast(`${site.name}：未登录（${why}）`);
       return;
     }
+    const quota = data.data && data.data.quota;
     GM_setValue("agentrouter:flow", { cycle: cycleStr(site), at: Date.now(), quota });
     try { await fetch("/api/user/logout", { credentials: "include" }); } catch (_) { /* 继续 */ }
     location.href = "/login";
