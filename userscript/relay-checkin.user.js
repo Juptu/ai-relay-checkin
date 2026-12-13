@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         中转站每日自动签到
 // @namespace    relay-checkin
-// @version      1.1.0
+// @version      1.1.1
 // @description  纯公益中转站每日自动签到：星驰API、AnyRouter、AgentRouter、OmniAi、ChatflowsAI。沿用浏览器已登录会话，不保存密码。
 // @author       Juptu
 // @match        *://*/*
@@ -59,6 +59,10 @@
     boundary.setHours(0, dueMinutes(site) - 10, 0, 0);
     if (now.getTime() < boundary.getTime()) boundary.setDate(boundary.getDate() - 1);
     return todayStr(boundary);
+  }
+
+  function isDone(site) {
+    return GM_getValue(`done:${site.id}`, "") === cycleStr(site);
   }
 
   function siteDue(site, now = new Date()) {
@@ -500,12 +504,15 @@
     wrap.addEventListener("click", (e) => { if (e.target === wrap) wrap.remove(); });
     wrap.querySelector("#rc-close").onclick = () => wrap.remove();
     wrap.querySelector("#rc-all").onclick = () => {
+      let opened = 0;
       for (const s of allSites()) {
+        if (!s.enabled || isDone(s)) continue; // 本周期已签的不重复签
         GM_setValue(`fail:${s.id}`, null);
         GM_setValue(`opened:${s.id}`, Date.now());
         GM_openInTab(s.url, { active: false, insert: true });
+        opened++;
       }
-      toast("已打开各站签到页，稍等看通知");
+      toast(opened ? `已打开 ${opened} 个待签站点` : "本周期都已签到，无需重复签");
     };
     wrap.querySelectorAll("[data-enable]").forEach((el) => {
       el.onchange = () => {
@@ -518,6 +525,7 @@
       el.onclick = async () => {
         const site = allSites().find((s) => s.id === el.dataset.sign);
         if (!site) return;
+        if (isDone(site)) { toast(`${site.name} 本周期已签到，不重复签`); return; }
         if (site.host === location.hostname && site.type !== "login") {
           el.textContent = "签到中…";
           const result = await pageCheckin(site.type, site.apiPath);
@@ -600,6 +608,7 @@
   try {
     GM_registerMenuCommand("立即签到全部站点", () => {
       for (const site of allSites()) {
+        if (!site.enabled || isDone(site)) continue; // 本周期已签的不重复签
         GM_setValue(`fail:${site.id}`, null);
         GM_setValue(`opened:${site.id}`, Date.now());
         GM_openInTab(site.url, { active: false, insert: true });
