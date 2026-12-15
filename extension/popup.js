@@ -39,6 +39,42 @@ async function ensurePermission(url) {
   return chrome.permissions.request({ origins: [pattern] });
 }
 
+// 与 background.js 相同的本地状态口径：只读缓存算下次签到/退避，不发请求
+const AUTO_ATTEMPT_LIMIT = 2;
+function siteState(site, settings, now = new Date()) {
+  const t = site.dueTime || (settings && settings.time) || "00:10";
+  const [h, m] = String(t).split(":").map((x) => parseInt(x, 10));
+  const dueMin = (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 10);
+  const boundary = new Date(now);
+  boundary.setHours(0, dueMin - 10, 0, 0);
+  if (now.getTime() < boundary.getTime()) boundary.setDate(boundary.getDate() - 1);
+  const p = (n) => String(n).padStart(2, "0");
+  const cycle = `${boundary.getFullYear()}-${p(boundary.getMonth() + 1)}-${p(boundary.getDate())}`;
+  const due = new Date(boundary.getTime() + 10 * 60 * 1000);
+  const nextCycleDue = new Date(due.getTime() + 24 * 3600 * 1000);
+  const attempts = site.attemptsCycle === cycle ? site.attempts || 0
+    : site.lastFailCycle === cycle ? 1 : 0;
+  const base = { cycle, attempts };
+  if (site.lastSuccessDate === cycle) return { ...base, status: "done", nextAt: nextCycleDue };
+  if (now.getTime() < due.getTime()) return { ...base, status: "waiting", nextAt: due };
+  if (attempts >= AUTO_ATTEMPT_LIMIT) return { ...base, status: "exhausted", nextAt: nextCycleDue };
+  if (site.lastFailCycle === cycle && site.nextRetryAt
+    && now.getTime() < new Date(site.nextRetryAt).getTime()) {
+    return { ...base, status: "backoff", nextAt: new Date(site.nextRetryAt) };
+  }
+  return { ...base, status: "due", nextAt: now };
+}
+
+function fmtAt(d) {
+  const p = (n) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function fmtRemain(ms) {
+  const min = Math.max(1, Math.round(ms / 60000));
+  return min >= 60 ? `${Math.floor(min / 60)} 小时 ${min % 60} 分` : `${min} 分钟`;
+}
+
 function fmtTime(iso) {
   if (!iso) return "";
   const d = new Date(iso);
@@ -79,6 +115,7 @@ async function render() {
       if (s) {
         s.enabled = toggle.checked;
         await chrome.storage.local.set({ sites: state.sites });
+        await chrome.runtime.sendMessage({ action: "reschedule" });
         toast(toggle.checked ? `已启用 ${site.name}` : `已停用 ${site.name}`);
       }
     });
@@ -94,6 +131,17 @@ async function render() {
     status.textContent = site.lastMessage
       ? `${fmtTime(site.lastRunAt)} ${site.lastMessage}`
       : "尚未签到";
+
+    const st = siteState(site, settings);
+    const detail = document.createElement("div");
+    detail.className = "url";
+    detail.textContent = (st.status === "backoff"
+      ? `退避中，约 ${fmtRemain(st.nextAt.getTime() - Date.now())} 后自动重试`
+      : st.status === "exhausted"
+        ? `本周期自动尝试已达上限，下次 ${fmtAt(st.nextAt)}`
+        : st.status === "due" ? "待签到"
+          : `下次签到 ${fmtAt(st.nextAt)}`)
+      + ` · 本周期自动尝试 ${st.attempts}/${AUTO_ATTEMPT_LIMIT}`;
 
     const actions = document.createElement("div");
     actions.className = "site-actions";
@@ -124,6 +172,7 @@ async function render() {
       await chrome.storage.local.set({
         sites: state.sites.filter((x) => x.id !== site.id),
       });
+      await chrome.runtime.sendMessage({ action: "reschedule" });
       render();
     });
     actions.append(btnCheckin, btnOpen, spacer, btnDel);
@@ -142,6 +191,7 @@ async function render() {
       if (s) {
         s.dueTime = dueInput.value;
         await chrome.storage.local.set({ sites: state.sites });
+        await chrome.runtime.sendMessage({ action: "reschedule" });
         toast(dueInput.value ? `${site.name} 每天 ${dueInput.value} 后签到` : `${site.name} 使用全局签到时间`);
       }
     });
@@ -177,7 +227,7 @@ async function render() {
       meta.append(cu);
     }
 
-    div.append(head, url, status, meta, actions);
+    div.append(head, url, status, detail, meta, actions);
     box.append(div);
   }
 
@@ -252,8 +302,10 @@ $("add-site").addEventListener("click", async () => {
     lastMessage: "",
     lastRunAt: "",
     lastSuccessDate: "", lastFailCycle: "",
+    attemptsCycle: "", attempts: 0, failCount: 0, nextRetryAt: "",
   });
   await chrome.storage.local.set({ sites: state.sites });
+  await chrome.runtime.sendMessage({ action: "reschedule" });
   $("new-name").value = "";
   $("new-url").value = "";
   $("new-checkin-url").value = "";

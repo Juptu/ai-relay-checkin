@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         中转站每日自动签到
 // @namespace    relay-checkin
-// @version      1.1.3
+// @version      1.2.0
 // @description  纯公益中转站每日自动签到：星驰API、AnyRouter、AgentRouter、OmniAi、ChatflowsAI。沿用浏览器已登录会话，不保存密码。
 // @author       Juptu
 // @match        *://*/*
@@ -54,54 +54,166 @@
 
   // 当前签到周期标识：周期从签到时间前 10 分钟（即重置时刻）起算，
   // 重置前补签记上一周期，不会误跳重置后的新周期。
-  function cycleStr(site, now = new Date()) {
+  function cycleStart(site, now = new Date()) {
     const boundary = new Date(now);
     boundary.setHours(0, dueMinutes(site) - 10, 0, 0);
     if (now.getTime() < boundary.getTime()) boundary.setDate(boundary.getDate() - 1);
-    return todayStr(boundary);
+    return boundary;
+  }
+
+  function cycleStr(site, now = new Date()) {
+    return todayStr(cycleStart(site, now));
+  }
+
+  // 本周期到期时刻（重置 + 10 分钟）
+  function dueAt(site, now = new Date()) {
+    return new Date(cycleStart(site, now).getTime() + 10 * 60 * 1000);
   }
 
   function isDone(site) {
     return GM_getValue(`done:${site.id}`, "") === cycleStr(site);
   }
 
-  function siteDue(site, now = new Date()) {
-    const due = new Date(now);
-    due.setHours(0, dueMinutes(site), 0, 0);
-    const boundary = new Date(now);
-    boundary.setHours(0, dueMinutes(site) - 10, 0, 0);
-    if (now.getTime() < boundary.getTime()) due.setDate(due.getDate() - 1);
-    if (now.getTime() < due.getTime()) return false;
-    const cycle = cycleStr(site, now);
-    if (GM_getValue(`done:${site.id}`, "") === cycle) return false;
-    // 本周期失败过就退避：普通站 3 小时，登录即签到站 6 小时
+  // ===== 本地优先调度状态：先算清楚再决定动不动，零打扰 =====
+  const AUTO_ATTEMPT_LIMIT = 2; // 每周期自动打开上限
+  const PATROL_THROTTLE_MS = 10 * 60 * 1000; // 两次巡检最小间隔
+  const PATROL_LOCK_TTL_MS = 2 * 60 * 1000; // 多标签页巡检锁
+  const INFLIGHT_MS = 10 * 60 * 1000; // 已打开等结果的窗口
+
+  function attemptsOf(site, cycle) {
+    const a = GM_getValue(`attempts:${site.id}`, null);
+    if (a && a.cycle === cycle) return a.count || 0;
+    // 旧版没有 attempts 记录：本周期失败过至少算尝试过 1 次，升级后不立刻重开
     const fail = GM_getValue(`fail:${site.id}`, null);
-    if (fail && fail.cycle === cycle) {
-      const backoff = (site.type === "login" ? 6 : 3) * 3600 * 1000;
-      if (now.getTime() - fail.at < backoff) return false;
-    }
-    return true;
+    return fail && fail.cycle === cycle ? 1 : 0;
   }
 
+  // 指数退避：30 分钟 → 1 小时 → 2 小时…普通站封顶 3 小时，login 型封顶 6 小时
+  function backoffMs(site, failCount) {
+    const cap = (site.type === "login" ? 6 : 3) * 3600 * 1000;
+    return Math.min(30 * 60 * 1000 * 2 ** Math.max(0, failCount - 1), cap);
+  }
+
+  function failInfo(site, cycle) {
+    const fail = GM_getValue(`fail:${site.id}`, null);
+    if (!fail || fail.cycle !== cycle) return null;
+    const count = fail.count || 1;
+    // 旧版 fail 只有 {cycle, at}，按第一次失败的退避推算下次重试
+    const nextRetryAt = fail.nextRetryAt || fail.at + backoffMs(site, count);
+    return { ...fail, count, nextRetryAt };
+  }
+
+  // 只读本地状态，算出该站现在该不该动、下次什么时候动
+  function siteState(site, now = new Date()) {
+    const cycle = cycleStr(site, now);
+    const due = dueAt(site, now);
+    const nextCycleDue = new Date(due.getTime() + 24 * 3600 * 1000);
+    const attempts = attemptsOf(site, cycle);
+    const base = { cycle, dueAt: due, nextCycleDue, attempts };
+    if (GM_getValue(`done:${site.id}`, "") === cycle) {
+      return { ...base, status: "done", nextAt: nextCycleDue };
+    }
+    if (now.getTime() < due.getTime()) {
+      return { ...base, status: "waiting", nextAt: due };
+    }
+    const opened = GM_getValue(`opened:${site.id}`, 0);
+    const last = GM_getValue(`last:${site.id}`, null);
+    if (opened && now.getTime() - opened < INFLIGHT_MS
+      && (!last || new Date(last.at).getTime() < opened)) {
+      return { ...base, status: "inflight", nextAt: new Date(opened + INFLIGHT_MS) };
+    }
+    if (attempts >= AUTO_ATTEMPT_LIMIT) {
+      return { ...base, status: "exhausted", nextAt: nextCycleDue };
+    }
+    const fail = failInfo(site, cycle);
+    if (fail && now.getTime() < fail.nextRetryAt) {
+      return { ...base, status: "backoff", nextAt: new Date(fail.nextRetryAt), fail };
+    }
+    return { ...base, status: "due", nextAt: now, fail };
+  }
+
+  function siteDue(site, now = new Date()) {
+    return siteState(site, now).status === "due";
+  }
+
+  function notifySummary(lines) {
+    if (!lines.length) return;
+    try {
+      GM_notification({
+        title: "中转站每日签到",
+        text: lines.join("\n"),
+        timeout: 6000,
+      });
+    } catch (_) { /* 通知不可用就算了 */ }
+  }
+
+  // 记录结果但不直接通知：通知由批次汇总统一发（一次巡检最多一条）
   function record(site, result) {
-    const cycle = cycleStr(site);
+    const now = new Date();
+    const cycle = cycleStr(site, now);
+    const prev = GM_getValue(`last:${site.id}`, null);
+    const changed = !prev || prev.status !== result.status;
     GM_setValue(`last:${site.id}`, {
-      status: result.status, message: result.message, at: new Date().toISOString(),
+      status: result.status, message: result.message, at: now.toISOString(),
     });
     if (result.status === "success" || result.status === "already") {
       GM_setValue(`done:${site.id}`, cycle);
       GM_setValue(`fail:${site.id}`, null);
     } else {
-      GM_setValue(`fail:${site.id}`, { cycle, at: Date.now() });
-    }
-    try {
-      GM_notification({
-        title: "中转站每日签到",
-        text: `${site.name}：${result.message}`,
-        timeout: 6000,
+      const prevFail = failInfo(site, cycle);
+      const count = (prevFail ? prevFail.count : 0) + 1;
+      // needs-login 自动重试没用（要人登录），退避到本周期结束；
+      // 用户手动打开站点页仍可立即重试（见 runOnSite）
+      const nextRetryAt = result.status === "needs-login"
+        ? dueAt(site, now).getTime() + 24 * 3600 * 1000
+        : now.getTime() + backoffMs(site, count);
+      GM_setValue(`fail:${site.id}`, {
+        cycle, at: now.getTime(), count, status: result.status, nextRetryAt,
       });
-    } catch (_) { /* 通知不可用就算了 */ }
+    }
     console.log(`[relay-checkin] ${site.name}: ${result.status} ${result.message}`);
+    return { changed };
+  }
+
+  // 批次汇总：巡检/手动全部打开的站各自回报，最后一个完成时发一条汇总通知。
+  // already 静默；失败只在状态变化时进汇总，避免每周期重复吵。
+  function summarizeBatch(batch) {
+    const lines = Object.values(batch.results || {})
+      .filter((r) => r.status === "success" || (r.status !== "already" && r.changed))
+      .map((r) => `${r.name}：${r.message}`);
+    notifySummary(lines);
+  }
+
+  function reportBatch(site, result, changed) {
+    const batch = GM_getValue("patrol:batch", null);
+    if (!batch || !batch.expected.includes(site.id) || batch.results[site.id]) return;
+    batch.results[site.id] = {
+      name: site.name, status: result.status, message: result.message, changed,
+    };
+    if (Object.keys(batch.results).length >= batch.expected.length) {
+      GM_setValue("patrol:batch", null);
+      summarizeBatch(batch);
+    } else {
+      GM_setValue("patrol:batch", batch);
+    }
+  }
+
+  // manual=true 表示用户手动打开/点击：成功或状态变化才 toast，不刷屏
+  function recordAndReport(site, result, { manual = false } = {}) {
+    const { changed } = record(site, result);
+    reportBatch(site, result, changed);
+    if (manual && (result.status === "success" || changed)) {
+      toast(`${site.name}：${result.message}`);
+    }
+    return changed;
+  }
+
+  function cleanupStaleBatch() {
+    const batch = GM_getValue("patrol:batch", null);
+    if (batch && Date.now() - batch.startedAt > INFLIGHT_MS) {
+      GM_setValue("patrol:batch", null);
+      summarizeBatch(batch); // 没回报的站不阻塞汇总
+    }
   }
 
   // ===== 在站点页面里执行的签到逻辑（与扩展版共用同一套接口判断）=====
@@ -396,7 +508,7 @@
   }
 
   // ===== AgentRouter：登录即签到，退出后用 GitHub 重登 =====
-  async function agentRouterFlow(site) {
+  async function agentRouterFlow(site, force = false) {
     const state = GM_getValue("agentrouter:flow", null);
     const onLogin = location.pathname.startsWith("/login");
 
@@ -411,7 +523,7 @@
           await sleep(800);
         }
         GM_setValue("agentrouter:flow", null);
-        record(site, { status: "error", message: "登录页没找到 GitHub 按钮，请手动登录一次" });
+        recordAndReport(site, { status: "error", message: "登录页没找到 GitHub 按钮，请手动登录一次" }, { manual: force });
         return;
       }
       // 已跳回站点：核对登录状态
@@ -423,28 +535,27 @@
           const quota = data.data && data.data.quota;
           const grew = typeof state.quota === "number" && typeof quota === "number"
             && quota > state.quota;
-          record(site, grew
+          recordAndReport(site, grew
             ? { status: "success", message: "重登签到成功，额度已到账" }
-            : { status: "already", message: "重登完成，额度未变化（今日可能已签到）" });
+            : { status: "already", message: "重登完成，额度未变化（今日可能已签到）" }, { manual: force });
           maybeClose(site);
         } else {
-          record(site, { status: "error", message: "重登后仍未登录，请手动登录一次" });
+          recordAndReport(site, { status: "error", message: "重登后仍未登录，请手动登录一次" }, { manual: force });
         }
       } catch (_) {
         GM_setValue("agentrouter:flow", null);
-        record(site, { status: "error", message: "重登后核对失败，请手动确认登录状态" });
+        recordAndReport(site, { status: "error", message: "重登后核对失败，请手动确认登录状态" }, { manual: force });
       }
       return;
     }
 
-    if (!siteDue(site) || onLogin) return;
+    if ((!force && !siteDue(site)) || onLogin) return;
     // 记录签到前余额，退出，再去登录页
     const { ok, data, status } = await fetchSelf();
     if (!ok) {
       const why = (data && (data.message || data.msg)) || `HTTP ${status}`;
-      record(site, { status: "needs-login",
-        message: `未登录或登录状态读取失败（${why}），请确认已登录该站` });
-      toast(`${site.name}：未登录（${why}）`);
+      recordAndReport(site, { status: "needs-login",
+        message: `未登录或登录状态读取失败（${why}），请确认已登录该站` }, { manual: force });
       return;
     }
     const quota = data.data && data.data.quota;
@@ -477,22 +588,20 @@
 
   async function runOnSite(site) {
     if (!site.enabled) return;
-    if (site.type === "login") { await agentRouterFlow(site); return; }
-    // 用户自己打开站点页面时不受失败退避限制，立即重试；
-    // 脚本后台打开的标签页仍按退避走，避免刷屏
-    const openedByScript = Date.now() - GM_getValue(`opened:${site.id}`, 0) < 5 * 60 * 1000;
-    if (!siteDue(site)) {
-      if (openedByScript) return;
-      if (GM_getValue(`done:${site.id}`, "") === cycleStr(site)) return;
-      const due = new Date(); due.setHours(0, dueMinutes(site), 0, 0);
-      const boundary = new Date(); boundary.setHours(0, dueMinutes(site) - 10, 0, 0);
-      if (Date.now() < boundary.getTime()) due.setDate(due.getDate() - 1);
-      if (Date.now() < due.getTime()) return; // 还没到签到时间
-    }
+    const state = siteState(site);
+    if (state.status === "done" || state.status === "waiting") return; // 已签/未到期零打扰
+    const batch = GM_getValue("patrol:batch", null);
+    const inBatch = !!(batch && batch.expected.includes(site.id) && !batch.results[site.id]);
+    const manualOpen = Date.now() - GM_getValue(`manual-open:${site.id}`, 0) < INFLIGHT_MS;
+    const scriptOpen = Date.now() - GM_getValue(`opened:${site.id}`, 0) < INFLIGHT_MS;
+    // 用户自己打开站点页（或手动点签到打开的）不受退避/尝试上限限制，立即重试；
+    // 脚本巡检打开的按批次走；来历不明的脚本标签页仍按到期状态走
+    const manualVisit = manualOpen || !scriptOpen;
+    if (!inBatch && !manualVisit && state.status !== "due") return;
+    if (site.type === "login") { await agentRouterFlow(site, manualVisit || inBatch); return; }
     await sleep(1200); // 等 SPA / WAF cookie 就绪
     const result = await pageCheckin(site.type, site.apiPath);
-    record(site, result);
-    toast(`${site.name}：${result.message}`);
+    recordAndReport(site, result, { manual: manualVisit });
     if (result.status === "success" || result.status === "already") maybeClose(site);
   }
 
@@ -508,15 +617,27 @@
     wrap.id = "relay-checkin-panel";
     wrap.style.cssText = "position:fixed;inset:0;z-index:999998;background:rgba(0,0,0,.45);"
       + "display:flex;align-items:center;justify-content:center;font-family:system-ui,sans-serif";
+    const fmtAt = (d) => `${d.getMonth() + 1}/${d.getDate()} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+    const fmtRemain = (ms) => {
+      const min = Math.max(1, Math.round(ms / 60000));
+      return min >= 60 ? `${Math.floor(min / 60)} 小时 ${min % 60} 分` : `${min} 分钟`;
+    };
     const rows = allSites().map((s) => {
       const last = GM_getValue(`last:${s.id}`, null);
-      const done = GM_getValue(`done:${s.id}`, "") === cycleStr(s);
-      const status = done ? "本周期已签" : last ? esc(last.message) : "暂无记录";
+      const st = siteState(s); // 只读本地缓存，不发请求
+      const status = st.status === "done" ? "本周期已签" : last ? esc(last.message) : "暂无记录";
+      const detail = st.status === "backoff"
+        ? `退避中，约 ${fmtRemain(st.nextAt.getTime() - Date.now())} 后自动重试`
+        : st.status === "exhausted"
+          ? `本周期自动尝试已达上限，下次 ${fmtAt(st.nextAt)}`
+          : st.status === "due" ? "待签到"
+            : `下次签到 ${fmtAt(st.nextAt)}`;
       const custom = !SITES.some((x) => x.id === s.id);
       return `<div style="display:flex;gap:8px;align-items:center;padding:8px 0;border-bottom:1px solid #eee">
         <div style="flex:1;min-width:0">
           <b>${esc(s.name)}</b> <span style="color:#888;font-size:12px">${esc(s.host)} · ${esc(s.dueTime)} 签</span>
           <div style="color:#555;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${status}</div>
+          <div style="color:#999;font-size:12px">${detail} · 本周期自动尝试 ${st.attempts}/${AUTO_ATTEMPT_LIMIT}</div>
         </div>
         <label style="font-size:13px"><input type="checkbox" data-enable="${esc(s.id)}" ${s.enabled ? "checked" : ""}> 启用</label>
         <button data-sign="${esc(s.id)}">立即签到</button>
@@ -553,21 +674,17 @@
     wrap.addEventListener("click", (e) => { if (e.target === wrap) wrap.remove(); });
     wrap.querySelector("#rc-close").onclick = () => wrap.remove();
     wrap.querySelector("#rc-all").onclick = () => {
-      let opened = 0;
-      for (const s of allSites()) {
-        if (!s.enabled || isDone(s)) continue; // 本周期已签的不重复签
-        GM_setValue(`fail:${s.id}`, null);
-        GM_setValue(`opened:${s.id}`, Date.now());
-        GM_openInTab(s.url, { active: false, insert: true });
-        opened++;
-      }
-      toast(opened ? `已打开 ${opened} 个待签站点` : "本周期都已签到，无需重复签");
+      // 手动全部签到不受退避/尝试上限影响，但本周期已签的仍跳过
+      const targets = allSites().filter((s) => s.enabled && !isDone(s));
+      if (targets.length) startBatch(targets, { manual: true });
+      toast(targets.length ? `已打开 ${targets.length} 个待签站点` : "本周期都已签到，无需重复签");
     };
     wrap.querySelectorAll("[data-enable]").forEach((el) => {
       el.onchange = () => {
         const disabled = GM_getValue("disabled", {});
         disabled[el.dataset.enable] = !el.checked;
         GM_setValue("disabled", disabled);
+        scheduleNextCheck();
       };
     });
     wrap.querySelectorAll("[data-sign]").forEach((el) => {
@@ -578,11 +695,11 @@
         if (site.host === location.hostname && site.type !== "login") {
           el.textContent = "签到中…";
           const result = await pageCheckin(site.type, site.apiPath);
-          record(site, result);
-          toast(`${site.name}：${result.message}`);
+          recordAndReport(site, result, { manual: true });
           openPanel();
         } else {
-          GM_setValue(`fail:${site.id}`, null);
+          // 手动打开：不受退避/上限影响（不清除失败记录，自动调度仍按退避走）
+          GM_setValue(`manual-open:${site.id}`, Date.now());
           GM_setValue(`opened:${site.id}`, Date.now());
           GM_openInTab(site.url, { active: false, insert: true });
           toast(`已打开 ${site.name} 签到页`);
@@ -621,6 +738,7 @@
         ...(type === "login" ? { oauth: "github" } : {}),
       };
       GM_setValue("customSites", [...GM_getValue("customSites", []), site]);
+      scheduleNextCheck();
       openPanel();
       toast(`已添加 ${name}，请先登录该站`);
     };
@@ -638,36 +756,98 @@
     document.body.appendChild(btn);
   }
 
-  function scheduleFromAnyPage() {
-    // 在任意网页上巡检：到期的站后台打开签到页（每站 30 分钟内只开一次）
-    for (const site of allSites()) {
-      if (!site.enabled || !siteDue(site)) continue;
-      const lastOpen = GM_getValue(`opened:${site.id}`, 0);
-      if (Date.now() - lastOpen < 30 * 60 * 1000) continue;
-      GM_setValue(`opened:${site.id}`, Date.now());
-      try {
-        GM_openInTab(site.url, { active: false, insert: true });
-      } catch (_) {
-        window.open(site.url, "_blank");
-      }
-      break; // 一次只开一个，避免一堆标签页
+  // ===== 巡检调度：本地优先、到期才动、多标签页只跑一个 =====
+  const tabOwner = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  let patrolTimer = null;
+
+  function openSiteTab(site) {
+    GM_setValue(`opened:${site.id}`, Date.now());
+    try {
+      GM_openInTab(site.url, { active: false, insert: true });
+    } catch (_) {
+      window.open(site.url, "_blank");
     }
+  }
+
+  // 一批站点错峰后台打开，各自回报，汇总成一条通知
+  function startBatch(sites, { manual = false } = {}) {
+    GM_setValue("patrol:batch", {
+      id: tabOwner, manual, startedAt: Date.now(),
+      expected: sites.map((s) => s.id), results: {},
+    });
+    sites.forEach((site, i) => {
+      if (manual) GM_setValue(`manual-open:${site.id}`, Date.now());
+      if (i === 0) openSiteTab(site);
+      else setTimeout(() => openSiteTab(site), i * 2500);
+    });
+  }
+
+  // 算所有启用站的下一次到期时刻，定时器直接设到那一刻（+抖动），不轮询。
+  // 已有到期站时延迟到浏览器空闲再巡检，不抢页面加载。
+  function scheduleNextCheck() {
+    if (patrolTimer) { clearTimeout(patrolTimer); patrolTimer = null; }
+    const states = allSites().filter((s) => s.enabled).map((s) => siteState(s));
+    if (!states.length) return;
+    const nextAt = Math.min(...states.map((st) => st.nextAt.getTime()));
+    const delay = nextAt - Date.now();
+    if (delay <= 0) {
+      if (typeof requestIdleCallback === "function") {
+        patrolTimer = setTimeout(patrol, 20000); // 空闲回调兜底上限
+        requestIdleCallback(() => { clearTimeout(patrolTimer); patrol(); }, { timeout: 20000 });
+      } else {
+        patrolTimer = setTimeout(patrol, 15000);
+      }
+    } else {
+      const jitter = 5000 + Math.random() * 25000;
+      patrolTimer = setTimeout(patrol, delay + jitter);
+    }
+  }
+
+  function patrol() {
+    cleanupStaleBatch();
+    const now = Date.now();
+    const dueSites = allSites().filter((s) => s.enabled && siteState(s).status === "due");
+    if (!dueSites.length) { scheduleNextCheck(); return; } // 没到期：零打扰
+    // 节流：距上次巡检 <10 分钟且没有新到期的站，跳过（多标签页恢复时只跑一次）
+    const lastPatrol = GM_getValue("patrol:lastAt", 0);
+    const newlyDue = dueSites.some((s) => {
+      const st = siteState(s);
+      return st.dueAt.getTime() > lastPatrol
+        || (st.fail && st.fail.nextRetryAt > lastPatrol);
+    });
+    if (now - lastPatrol < PATROL_THROTTLE_MS && !newlyDue) {
+      patrolTimer = setTimeout(patrol, lastPatrol + PATROL_THROTTLE_MS - now);
+      return;
+    }
+    // 巡检锁：同一时刻只有一个标签页巡检
+    const lock = GM_getValue("patrol:lock", null);
+    if (lock && lock.owner !== tabOwner && lock.expires > now) {
+      patrolTimer = setTimeout(patrol, lock.expires - now + 1000);
+      return;
+    }
+    GM_setValue("patrol:lock", { owner: tabOwner, expires: now + PATROL_LOCK_TTL_MS });
+    GM_setValue("patrol:lastAt", now);
+    // 自动尝试计数在打开时就记，失败/没回报都算一次，本周期最多 2 次
+    for (const site of dueSites) {
+      const cycle = cycleStr(site);
+      GM_setValue(`attempts:${site.id}`, { cycle, count: attemptsOf(site, cycle) + 1 });
+    }
+    startBatch(dueSites);
+    scheduleNextCheck();
   }
 
   try {
     GM_registerMenuCommand("立即签到全部站点", () => {
-      for (const site of allSites()) {
-        if (!site.enabled || isDone(site)) continue; // 本周期已签的不重复签
-        GM_setValue(`fail:${site.id}`, null);
-        GM_setValue(`opened:${site.id}`, Date.now());
-        GM_openInTab(site.url, { active: false, insert: true });
-      }
+      const targets = allSites().filter((s) => s.enabled && !isDone(s));
+      if (targets.length) startBatch(targets, { manual: true });
     });
     GM_registerMenuCommand("打开签到面板", openPanel);
-  GM_registerMenuCommand("查看签到状态", () => {
+    GM_registerMenuCommand("查看签到状态", () => {
       const lines = allSites().map((s) => {
         const last = GM_getValue(`last:${s.id}`, null);
-        return `${s.name}：${last ? `${last.message}（${last.at.slice(0, 16).replace("T", " ")}）` : "还没签过"}`;
+        const st = siteState(s);
+        return `${s.name}：${st.status === "done" ? "本周期已签" : last ? last.message : "还没签过"}`
+          + `（本周期自动尝试 ${st.attempts}/${AUTO_ATTEMPT_LIMIT}）`;
       });
       alert(lines.join("\n"));
     });
@@ -677,9 +857,9 @@
   if (current) {
     showPanelButton();
     runOnSite(current);
+    scheduleNextCheck(); // 本站处理完，其余站按到期时刻定时，不立即巡检
   } else if (window.top === window.self) {
-    // 打开任意网页时顺手巡检一次，之后每 30 分钟再巡检（页面开着时）
-    scheduleFromAnyPage();
-    setInterval(scheduleFromAnyPage, 30 * 60 * 1000);
+    // 任意网页：先算下一次到期，没到期只设定时器；已到期等空闲再巡检
+    scheduleNextCheck();
   }
 })();

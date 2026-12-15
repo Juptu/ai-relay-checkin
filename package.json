@@ -1,0 +1,1 @@
+{"description":"中转站每日自动签到：油猴脚本 + 浏览器扩展","name":"ai-relay-checkin","private":true,"scripts":{"check":"node --check userscript/relay-checkin.user.js && node --check extension/background.js && node --check extension/popup.js","test":"node --test test/*.test.mjs"}}

@@ -18,6 +18,7 @@ const DEFAULT_SITES = [
     dueTime: "",
     oauth: "",
     lastStatus: "", lastMessage: "", lastRunAt: "", lastSuccessDate: "", lastFailCycle: "",
+    attemptsCycle: "", attempts: 0, failCount: 0, nextRetryAt: "",
   },
   {
     id: "anyrouter",
@@ -31,6 +32,7 @@ const DEFAULT_SITES = [
     dueTime: "08:10",
     oauth: "",
     lastStatus: "", lastMessage: "", lastRunAt: "", lastSuccessDate: "", lastFailCycle: "",
+    attemptsCycle: "", attempts: 0, failCount: 0, nextRetryAt: "",
   },
   {
     id: "agentrouter",
@@ -43,6 +45,7 @@ const DEFAULT_SITES = [
     dueTime: "",
     oauth: "github", // 默认 GitHub 登录；也可在弹窗里改成 linuxdo
     lastStatus: "", lastMessage: "", lastRunAt: "", lastSuccessDate: "", lastFailCycle: "",
+    attemptsCycle: "", attempts: 0, failCount: 0, nextRetryAt: "",
   },
   {
     id: "omniai",
@@ -55,6 +58,7 @@ const DEFAULT_SITES = [
     dueTime: "",
     oauth: "",
     lastStatus: "", lastMessage: "", lastRunAt: "", lastSuccessDate: "", lastFailCycle: "",
+    attemptsCycle: "", attempts: 0, failCount: 0, nextRetryAt: "",
   },
   {
     id: "chatflowsai",
@@ -68,9 +72,10 @@ const DEFAULT_SITES = [
     dueTime: "12:10",
     oauth: "",
     lastStatus: "", lastMessage: "", lastRunAt: "", lastSuccessDate: "", lastFailCycle: "",
+    attemptsCycle: "", attempts: 0, failCount: 0, nextRetryAt: "",
   },
 ];
-const PRESETS_VERSION = 5;
+const PRESETS_VERSION = 6;
 
 const DEFAULT_SETTINGS = { time: "00:10", notify: true };
 
@@ -103,11 +108,12 @@ async function ensureDefaults() {
     const ids = new Set(data.sites.map((x) => x.id));
     patch.sites = [
       ...data.sites.map((x) => {
-        let site = x.id === "agentrouter" && !x.oauth ? { ...x, oauth: "github" } : x;
+        let site = { attemptsCycle: "", attempts: 0, failCount: 0, nextRetryAt: "", ...x };
+        if (site.id === "agentrouter" && !site.oauth) site = { ...site, oauth: "github" };
         // v1.2.3 起 lastSuccessDate 按各站重置周期记（见 siteCycleStr），
         // 旧版按本地日期记的值对单独设了签到时间的站不可靠，清掉让它
         // 到点后复查一次（已签会返回 already，不会重复领取）。
-        if (site.dueTime && site.lastSuccessDate) site = { ...site, lastSuccessDate: "" };
+        if ((data.presetsVersion || 1) < 5 && site.dueTime && site.lastSuccessDate) site = { ...site, lastSuccessDate: "" };
         return site;
       }),
       ...structuredClone(DEFAULT_SITES).filter((x) => !ids.has(x.id)),
@@ -118,12 +124,19 @@ async function ensureDefaults() {
   if (Object.keys(patch).length) await saveState(patch);
 }
 
-// 每 30 分钟巡检一次：到了该站的签到时间且今天还没签成功，就签。
-// 这样不同站点重置时间不同（00:00 / 08:00 / 12:00）都能覆盖，
-// 浏览器当时没开也会在启动后补签。
-async function scheduleDaily() {
+// 精确调度：算所有启用站的下一次到期时刻，alarm 直接设到那一刻（+抖动），
+// 不再每 30 分钟轮询。不同站点重置时间不同（00:00 / 08:00 / 12:00）
+// 各自到期各自触发；浏览器当时没开，启动时只在有到期站才补签。
+async function scheduleNext() {
   await chrome.alarms.clear("daily-checkin");
-  chrome.alarms.create("checkin-tick", { delayInMinutes: 1, periodInMinutes: 30 });
+  await chrome.alarms.clear("checkin-tick");
+  await chrome.alarms.clear("checkin-next");
+  const { sites, settings } = await getState();
+  const states = sites.filter((s) => s.enabled).map((s) => siteState(s, settings));
+  if (!states.length) return;
+  const nextAt = Math.min(...states.map((st) => st.nextAt.getTime()));
+  const jitter = 5000 + Math.random() * 25000;
+  chrome.alarms.create("checkin-next", { when: Math.max(Date.now() + 30000, nextAt + jitter) });
 }
 
 function dueMinutes(site, settings) {
@@ -144,7 +157,22 @@ function siteCycleStr(site, settings, now = new Date()) {
   return todayStr(boundary);
 }
 
-function siteDue(site, settings, now = new Date()) {
+const AUTO_ATTEMPT_LIMIT = 2; // 每周期自动尝试上限
+
+// 指数退避：30 分钟 → 1 小时 → 2 小时…普通站封顶 3 小时，login 型封顶 6 小时
+function backoffMs(site, failCount) {
+  const cap = (site.type === "login" ? 6 : 3) * 3600 * 1000;
+  return Math.min(30 * 60 * 1000 * 2 ** Math.max(0, failCount - 1), cap);
+}
+
+function attemptsOf(site, cycle) {
+  if (site.attemptsCycle === cycle) return site.attempts || 0;
+  // 旧版没有 attempts 记录：本周期失败过至少算尝试过 1 次
+  return site.lastFailCycle === cycle ? 1 : 0;
+}
+
+// 只读本地状态：该站现在该不该动、下次什么时候动（面板展示共用同一套口径）
+function siteState(site, settings, now = new Date()) {
   // 到期时刻属于当前周期：重置前（如 AnyRouter 早上 07:xx、ChatflowsAI
   // 上午）当前周期是昨天开始的，到期时刻也是昨天的签到时间，早已过去，
   // 应立即自动补签，而不是等到今天的签到时间把上一周期漏掉。
@@ -154,18 +182,59 @@ function siteDue(site, settings, now = new Date()) {
   const boundary = new Date(now);
   boundary.setHours(0, dueMinutes(site, settings) - 10, 0, 0);
   if (now.getTime() < boundary.getTime()) due.setDate(due.getDate() - 1);
-  if (now.getTime() < due.getTime()) return false;
   const cycle = siteCycleStr(site, settings, now);
-  if (site.lastSuccessDate === cycle) return false;
-  // 本周期已失败过就退避再重试，别每 30 分钟巡检都重开页面、重复通知；
-  // 登录即签到类失败意味着要退出重登，退避更久。手动「立即签到」不受影响，
-  // 新周期（重置后）也不受上一周期失败的影响。
-  if (site.lastFailCycle === cycle && site.lastRunAt) {
-    const ageMs = now.getTime() - new Date(site.lastRunAt).getTime();
-    const backoffMs = (site.type === "login" ? 6 : 3) * 60 * 60 * 1000;
-    if (ageMs >= 0 && ageMs < backoffMs) return false;
+  const nextCycleDue = new Date(due.getTime() + 24 * 3600 * 1000);
+  const attempts = attemptsOf(site, cycle);
+  const base = { cycle, dueAt: due, nextCycleDue, attempts };
+  if (site.lastSuccessDate === cycle) {
+    return { ...base, status: "done", nextAt: nextCycleDue };
   }
-  return true;
+  if (now.getTime() < due.getTime()) {
+    return { ...base, status: "waiting", nextAt: due };
+  }
+  if (attempts >= AUTO_ATTEMPT_LIMIT) {
+    return { ...base, status: "exhausted", nextAt: nextCycleDue };
+  }
+  if (site.lastFailCycle === cycle && site.lastRunAt) {
+    const failCount = site.failCount || 1;
+    // 旧版没有 nextRetryAt，按第一次失败的退避推算
+    const nextRetryAt = site.nextRetryAt
+      ? new Date(site.nextRetryAt).getTime()
+      : new Date(site.lastRunAt).getTime() + backoffMs(site, failCount);
+    if (now.getTime() < nextRetryAt) {
+      return { ...base, status: "backoff", nextAt: new Date(nextRetryAt) };
+    }
+  }
+  return { ...base, status: "due", nextAt: now };
+}
+
+function siteDue(site, settings, now = new Date()) {
+  return siteState(site, settings, now).status === "due";
+}
+
+// 把一次签到结果写回站点记录（退避/尝试计数在此统一维护）
+function applyResult(site, settings, result) {
+  const now = new Date();
+  const cycle = siteCycleStr(site, settings, now);
+  const changed = site.lastStatus !== result.status;
+  site.lastStatus = result.status;
+  site.lastMessage = result.message;
+  site.lastRunAt = now.toISOString();
+  if (result.status === "success" || result.status === "already") {
+    site.lastSuccessDate = cycle;
+    site.lastFailCycle = "";
+    site.failCount = 0;
+    site.nextRetryAt = "";
+  } else {
+    const count = (site.lastFailCycle === cycle ? site.failCount || 1 : 0) + 1;
+    site.lastFailCycle = cycle;
+    site.failCount = count;
+    // needs-login 自动重试没用，退避到本周期结束；手动签到不受影响
+    site.nextRetryAt = new Date(result.status === "needs-login"
+      ? siteState(site, settings, now).nextCycleDue.getTime()
+      : now.getTime() + backoffMs(site, count)).toISOString();
+  }
+  return changed;
 }
 
 async function addLog(entry) {
@@ -792,26 +861,24 @@ async function checkinAll({ force = false, manual = false, reason = "scheduled",
     const results = [];
     for (const site of state.sites) {
       if (!site.enabled) continue;
-      if (dueOnly && !siteDue(site, state.settings)) continue;
-      const cycle = siteCycleStr(site, state.settings);
-      const alreadyFailedThisCycle = site.lastFailCycle === cycle;
-      const r = await checkinSite(site, { force, manual, settings: state.settings });
-      // 同一周期重复失败不再弹通知，第一次失败和成功照常通知
-      const notify = manual || r.status === "success" || r.status === "already"
-        || !alreadyFailedThisCycle;
-      results.push({ name: site.name, notify, ...r });
-      site.lastStatus = r.status;
-      site.lastMessage = r.message;
-      site.lastRunAt = new Date().toISOString();
-      if (r.status === "success" || r.status === "already") {
-        site.lastSuccessDate = cycle;
-        site.lastFailCycle = "";
-      } else {
-        site.lastFailCycle = cycle;
+      const st = siteState(site, state.settings);
+      if (st.status === "done") continue; // 本周期已签：手动也不重复签，零打扰
+      if (dueOnly && st.status !== "due") continue; // 未到期/退避/达上限都不动
+      if (!manual) {
+        // 自动尝试在打开前计数，失败或没回报都算一次，本周期最多 2 次
+        site.attemptsCycle = st.cycle;
+        site.attempts = st.attempts + 1;
+        await saveState({ sites: state.sites });
       }
+      const r = await checkinSite(site, { force, manual, settings: state.settings });
+      const changed = applyResult(site, state.settings, r);
+      // 通知合并：already 静默，失败只在状态变化时进汇总
+      const notify = r.status === "success" || (r.status !== "already" && changed);
+      results.push({ name: site.name, notify, ...r });
       await addLog({ site: site.name, status: r.status, message: r.message, reason });
     }
     await saveState({ sites: state.sites });
+    await scheduleNext();
 
     const { settings } = await getState();
     const lines = results.filter((r) => r.notify).map((r) => `${r.name}：${r.message}`);
@@ -829,25 +896,29 @@ async function checkinAll({ force = false, manual = false, reason = "scheduled",
   }
 }
 
-// 浏览器启动时补签：到了签到时间且今天还没签成功的站点，补一次
+// 浏览器启动时补签：只有存在到期站才跑，已签/未到期的零打扰
 async function catchUp() {
+  const { sites, settings } = await getState();
+  if (!sites.some((s) => s.enabled && siteDue(s, settings))) return;
   await checkinAll({ reason: "startup-catchup", dueOnly: true });
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
   await ensureDefaults();
-  await scheduleDaily();
+  await scheduleNext();
+  await catchUp();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   await ensureDefaults();
-  await scheduleDaily();
+  await scheduleNext();
   await catchUp();
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === "checkin-tick" || alarm.name === "daily-checkin") {
+  if (["checkin-next", "checkin-tick", "daily-checkin"].includes(alarm.name)) {
     await checkinAll({ reason: "scheduled", dueOnly: true });
+    await scheduleNext();
   }
 });
 
@@ -860,25 +931,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         const state = await getState();
         const site = state.sites.find((s) => s.id === msg.siteId);
         if (!site) { sendResponse({ ok: false, message: "站点不存在" }); return; }
+        // 手动签到不受退避/尝试上限影响，但本周期已签不重复签、不开标签
+        if (siteState(site, state.settings).status === "done") {
+          sendResponse({ ok: true, results: [{ name: site.name, siteId: site.id, status: "already", message: "本周期已签到，不重复签" }] });
+          return;
+        }
         const wasEnabled = site.enabled;
         site.enabled = true;
         await saveState({ sites: state.sites });
         const r = await checkinSite(site, { force: true, manual: true, settings: state.settings });
         site.enabled = wasEnabled;
-        site.lastStatus = r.status;
-        site.lastMessage = r.message;
-        site.lastRunAt = new Date().toISOString();
-        if (r.status === "success" || r.status === "already") {
-          site.lastSuccessDate = siteCycleStr(site, state.settings);
-          site.lastFailCycle = "";
-        } else {
-          site.lastFailCycle = siteCycleStr(site, state.settings);
-        }
+        applyResult(site, state.settings, r);
         await saveState({ sites: state.sites });
+        await scheduleNext();
         await addLog({ site: site.name, status: r.status, message: r.message, reason: "manual" });
         sendResponse({ ok: true, results: [{ name: site.name, ...r }] });
       } else if (msg.action === "reschedule") {
-        await scheduleDaily();
+        await scheduleNext();
         sendResponse({ ok: true });
       } else {
         sendResponse({ ok: false, message: "未知操作" });
